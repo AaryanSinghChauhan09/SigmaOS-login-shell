@@ -1,20 +1,16 @@
-//! SigmaOS-login-shell — CLI over the persistent shell store.
+//! SigmaOS-login-shell CLI — chsh-style login shell tool.
 //!
-//! Commands:
-//!   shell add <id> <name> [kind] [detail]
-//!   shell list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   chsh-shell list                 All users + shells
+//!   chsh-shell get USER             Show user's shell
+//!   chsh-shell set USER SHELL       Change login shell
+//!   chsh-shell shells                Valid shells (/etc/shells)
+//!   chsh-shell users-of SHELL       Users with a given shell
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_LOGIN_SHELL_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/login-shell.db`.
+//! Env: SIGMAOS_PASSWD, SIGMAOS_SHELLS.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use login_shell::{Event, LoginShell, Shell};
+use login_shell::{get_user, list_users, set_shell, users_with_shell, valid_shells};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-login-shell: {msg}");
@@ -23,142 +19,73 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-login-shell [--store PATH] <command>\n\
+        "usage: sigmaos-login-shell <command>\n\
          \n\
          commands:\n\
-         \x20 shell add <id> <name> [kind] [detail]\n\
-         \x20 shell list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 list\n\
+         \x20 get USER\n\
+         \x20 set USER SHELL\n\
+         \x20 shells\n\
+         \x20 users-of SHELL"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_LOGIN_SHELL_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/login-shell.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/login-shell.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("login-shell.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match LoginShell::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "shell" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_shell(Shell {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match args[0].as_str() {
+        "list" => match list_users() {
+            Ok(users) => {
+                for u in users {
+                    println!("{}\t{}\t{}", u.name, u.uid, u.shell);
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.shells() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "get" => {
+            let Some(name) = args.get(1) else { usage() };
+            match get_user(name) {
+                Ok(u) => {
+                    println!("{}", u.shell);
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+        }
+        "set" => {
+            if args.len() < 3 {
+                usage();
+            }
+            match set_shell(&args[1], &args[2]) {
+                Ok(()) => {
+                    println!("{} shell → {}", args[1], args[2]);
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("shells: {}", store.shell_count());
-            println!("events: {}", store.event_count());
+        }
+        "shells" => {
+            for s in valid_shells() {
+                println!("{s}");
+            }
+            ExitCode::SUCCESS
+        }
+        "users-of" => {
+            let Some(shell) = args.get(1) else { usage() };
+            match users_with_shell(shell) {
+                Ok(users) => {
+                    for u in users {
+                        println!("{}", u.name);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

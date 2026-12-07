@@ -1,240 +1,228 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-login-shell: login shell component model.
+//! SigmaOS-login-shell: real login-shell management (chsh-style).
 //!
-//! Real implementation: shells, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Reads/writes the shell field in `/etc/passwd` for local users,
+//! validates against `/etc/shells`, and lists users/shells.
+//! Inspired by `chsh` from shadow-utils.
+//!
+//! Env overrides (tests):
+//!   SIGMAOS_PASSWD    — passwd file (default /etc/passwd)
+//!   SIGMAOS_SHELLS    — shells file (default /etc/shells)
 
-use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::path::PathBuf;
 
+/// A passwd entry (only fields we need).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Shell {
-    pub id: String,
+pub struct PasswdEntry {
     pub name: String,
-    pub kind: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub gecos: String,
+    pub home: String,
+    pub shell: String,
 }
 
 #[derive(Debug)]
-pub enum LoginShellError {
-    EmptyShellName,
-    DuplicateShell(String),
-    EmptyEventSubject,
+pub enum ShellError {
     Io(std::io::Error),
-    CorruptLine(usize),
+    NotFound(String),
+    InvalidShell(String),
+    Parse(String),
 }
 
-impl fmt::Display for LoginShellError {
+impl fmt::Display for ShellError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyShellName => write!(f, "shell name must not be empty"),
-            Self::DuplicateShell(id) => write!(f, "duplicate shell {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Io(e) => write!(f, "{e}"),
+            Self::NotFound(u) => write!(f, "user not found: {u}"),
+            Self::InvalidShell(s) => write!(f, "shell not in /etc/shells: {s}"),
+            Self::Parse(m) => write!(f, "parse error: {m}"),
         }
     }
 }
 
-impl std::error::Error for LoginShellError {}
+impl std::error::Error for ShellError {}
 
-pub struct LoginShell {
-    pub name: String,
-    shells: BTreeMap<String, Shell>,
-    events: BTreeMap<String, Event>,
+impl From<std::io::Error> for ShellError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
-impl LoginShell {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            shells: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
+fn passwd_path() -> PathBuf {
+    std::env::var_os("SIGMAOS_PASSWD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/passwd"))
+}
 
-    pub fn add_shell(&mut self, item: Shell) -> Result<(), LoginShellError> {
-        if item.name.trim().is_empty() {
-            return Err(LoginShellError::EmptyShellName);
-        }
-        let id = item.id.clone();
-        if self.shells.contains_key(&id) {
-            return Err(LoginShellError::DuplicateShell(id.clone()));
-        }
-        self.shells.insert(id, item);
-        Ok(())
-    }
+fn shells_path() -> PathBuf {
+    std::env::var_os("SIGMAOS_SHELLS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/shells"))
+}
 
-    pub fn shell_count(&self) -> usize {
-        self.shells.len()
+/// Parse one passwd line into an entry.
+pub fn parse_passwd_line(line: &str) -> Result<Option<PasswdEntry>, ShellError> {
+    let t = line.trim_end_matches('\n').trim_end_matches('\r');
+    if t.is_empty() || t.starts_with('#') {
+        return Ok(None);
     }
+    let f: Vec<&str> = t.split(':').collect();
+    if f.len() < 7 {
+        return Err(ShellError::Parse(format!("bad passwd line: {t}")));
+    }
+    Ok(Some(PasswdEntry {
+        name: f[0].to_string(),
+        uid: f[2]
+            .parse()
+            .map_err(|_| ShellError::Parse(format!("bad uid: {}", f[2])))?,
+        gid: f[3]
+            .parse()
+            .map_err(|_| ShellError::Parse(format!("bad gid: {}", f[3])))?,
+        gecos: f[4].to_string(),
+        home: f[5].to_string(),
+        shell: f[6].to_string(),
+    }))
+}
 
-    pub fn get_shell(&self, id: &str) -> Option<&Shell> {
-        self.shells.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), LoginShellError> {
-        if event.subject.trim().is_empty() {
-            return Err(LoginShellError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn shells(&self) -> impl Iterator<Item = &Shell> {
-        self.shells.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.shells.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, LoginShellError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(LoginShellError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || LoginShellError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_shell(Shell {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+/// All passwd entries.
+pub fn list_users() -> Result<Vec<PasswdEntry>, ShellError> {
+    let text = fs::read_to_string(passwd_path())?;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        match parse_passwd_line(line) {
+            Ok(Some(e)) => out.push(e),
+            Ok(None) => {}
+            Err(e) => {
+                return Err(ShellError::Parse(format!("line {}: {e}", i + 1)));
             }
         }
-        Ok(store)
     }
+    Ok(out)
+}
+
+/// Valid login shells from /etc/shells (missing file → allow all).
+pub fn valid_shells() -> Vec<String> {
+    match fs::read_to_string(shells_path()) {
+        Ok(text) => text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Get one user's entry.
+pub fn get_user(name: &str) -> Result<PasswdEntry, ShellError> {
+    list_users()?
+        .into_iter()
+        .find(|u| u.name == name)
+        .ok_or_else(|| ShellError::NotFound(name.to_string()))
+}
+
+/// Users sharing a given shell.
+pub fn users_with_shell(shell: &str) -> Result<Vec<PasswdEntry>, ShellError> {
+    Ok(list_users()?
+        .into_iter()
+        .filter(|u| u.shell == shell)
+        .collect())
+}
+
+/// Set a user's shell (chsh). Validates against /etc/shells when
+/// the file exists and is non-empty.
+pub fn set_shell(name: &str, shell: &str) -> Result<(), ShellError> {
+    // Basic shell path sanity.
+    if !shell.starts_with('/') || shell.contains(char::is_whitespace) {
+        return Err(ShellError::Parse(format!("bad shell path: {shell}")));
+    }
+    let shells = valid_shells();
+    if !shells.is_empty() && !shells.iter().any(|s| s == shell) {
+        return Err(ShellError::InvalidShell(shell.to_string()));
+    }
+    let path = passwd_path();
+    let text = fs::read_to_string(&path)?;
+    let mut out = String::with_capacity(text.len());
+    let mut found = false;
+    for line in text.lines() {
+        let mut parts: Vec<&str> = line.split(':').collect();
+        if parts.len() >= 7 && parts[0] == name {
+            parts[6] = shell;
+            out.push_str(&parts.join(":"));
+            found = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if !found {
+        return Err(ShellError::NotFound(name.to_string()));
+    }
+    // Atomic replace.
+    let tmp = path.with_extension("passwd.tmp");
+    fs::write(&tmp, out)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    fn sample_shell(id: &str, name: &str) -> Shell {
-        Shell {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("sigmaos-shell-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), dir.join("passwd"))
     }
 
     #[test]
-    fn test_create() {
-        let m = LoginShell::new("LoginShell");
-        assert_eq!(m.name, "LoginShell");
-        assert_eq!(m.shell_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn test_parse_passwd_line() {
+        let e = parse_passwd_line("alice:x:1000:1000:Alice:/home/alice:/bin/bash")
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.name, "alice");
+        assert_eq!(e.shell, "/bin/bash");
+        assert!(parse_passwd_line("# comment").unwrap().is_none());
+        assert!(parse_passwd_line("bad:line").is_err());
     }
 
     #[test]
-    fn test_add_shell() {
-        let mut m = LoginShell::new("LoginShell");
-        m.add_shell(sample_shell("a1", "Alpha")).unwrap();
-        assert_eq!(m.shell_count(), 1);
-        assert!(m.get_shell("a1").is_some());
-    }
+    fn test_set_shell_roundtrip() {
+        let _g = LOCK.lock().unwrap();
+        let (dir, passwd) = fixture("set");
+        fs::write(
+            &passwd,
+            "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/sh\n",
+        )
+        .unwrap();
+        let shells = dir.join("shells");
+        fs::write(&shells, "/bin/bash\n/bin/sh\n/usr/bin/zsh\n").unwrap();
+        std::env::set_var("SIGMAOS_PASSWD", &passwd);
+        std::env::set_var("SIGMAOS_SHELLS", &shells);
 
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = LoginShell::new("LoginShell");
-        assert!(m.add_shell(sample_shell("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = LoginShell::new("LoginShell");
-        m.add_shell(sample_shell("x", "One")).unwrap();
-        assert!(m.add_shell(sample_shell("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = LoginShell::new("LoginShell");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        set_shell("alice", "/usr/bin/zsh").unwrap();
+        assert_eq!(get_user("alice").unwrap().shell, "/usr/bin/zsh");
+        // invalid shell rejected
+        assert!(matches!(
+            set_shell("alice", "/bin/fish"),
+            Err(ShellError::InvalidShell(_))
+        ));
+        // nonexistent user
+        assert!(matches!(
+            set_shell("bob", "/bin/bash"),
+            Err(ShellError::NotFound(_))
+        ));
+        // users_with_shell
+        assert_eq!(users_with_shell("/bin/bash").unwrap().len(), 1);
+        std::env::remove_var("SIGMAOS_PASSWD");
+        std::env::remove_var("SIGMAOS_SHELLS");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
