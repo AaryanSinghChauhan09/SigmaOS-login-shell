@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn test_set_shell_roundtrip() {
-        let _g = LOCK.lock().unwrap();
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, passwd) = fixture("set");
         fs::write(
             &passwd,
