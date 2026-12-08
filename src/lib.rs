@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-login-shell: real login-shell management (chsh-style).
 //!
 //! Reads/writes the shell field in `/etc/passwd` for local users,

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-login-shell CLI — chsh-style login shell tool.
 //!
 //!   chsh-shell list                 All users + shells
