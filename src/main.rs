@@ -18,24 +18,29 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-login-shell <command>\n\
+const USAGE: &str = "usage: sigmaos-login-shell <command>\n\
          \n\
          commands:\n\
          \x20 list\n\
          \x20 get USER\n\
          \x20 set USER SHELL\n\
          \x20 shells\n\
-         \x20 users-of SHELL"
-    );
+         \x20 users-of SHELL";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        usage();
+        help();
     }
     match args[0].as_str() {
         "list" => match list_users() {
