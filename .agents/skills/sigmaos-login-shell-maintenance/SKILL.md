@@ -1,6 +1,6 @@
 ---
 name: sigmaos-login-shell-maintenance
-description: Maintain SigmaOS-login-shell (system): login shell
+description: "Maintain SigmaOS-login-shell (system): login shell"
 ---
 
 # SigmaOS-login-shell Maintenance & Parity Skill
