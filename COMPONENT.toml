@@ -3,7 +3,7 @@ name = "SigmaOS-login-shell"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "login shell"
+description = "SigmaOS-login-shell — User Management component for SigmaOS."
 upstream = []
 
 [contract]
