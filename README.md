@@ -1,6 +1,6 @@
 # SigmaOS-login-shell
 
-- **Description:** login shell
+- **Description:** SigmaOS-login-shell — User Management component for SigmaOS.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~326 non-empty LOC
 - **Tests:** `tests/` present
