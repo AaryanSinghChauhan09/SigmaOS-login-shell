@@ -7,7 +7,7 @@ description = "real login-shell management (chsh-style)"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-login-shell"]
 depends_on = []
 
 [maturity]
