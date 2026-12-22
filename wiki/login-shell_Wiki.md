@@ -4,7 +4,7 @@ login shell
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-login-shell`
 - **Maturity:** Implemented
 - **Language:** rust
 
